@@ -105,6 +105,141 @@ class Block(nn.Module):
         x = x + self.mlp(self.ln_2(x))
         return x
 
+class MambaBlock(nn.Module):
+    """
+    Mamba block implementing selective state space models (SSM).
+    Based on "Mamba: Linear-Time Sequence Modeling with Selective State Spaces"
+    """
+
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        d_model = config.n_embd
+        d_state = getattr(config, 'd_state', 16)  # SSM state dimension
+        d_conv = getattr(config, 'd_conv', 4)     # Convolution kernel size
+        expand = getattr(config, 'expand', 2)     # Expansion factor
+
+        self.d_model = d_model
+        self.d_state = d_state
+        self.d_conv = d_conv
+        self.d_inner = int(expand * d_model)
+
+        # Layer norm
+        self.norm = LayerNorm(d_model, bias=config.bias)
+
+        # Input projection (with expansion)
+        self.in_proj = nn.Linear(d_model, self.d_inner * 2, bias=config.bias)
+
+        # Convolution for local context
+        self.conv1d = nn.Conv1d(
+            in_channels=self.d_inner,
+            out_channels=self.d_inner,
+            kernel_size=d_conv,
+            groups=self.d_inner,
+            padding=d_conv - 1,
+            bias=config.bias
+        )
+
+        # Projections for SSM parameters (B, C, Δ)
+        # These make the SSM "selective" by making parameters input-dependent
+        self.x_proj = nn.Linear(self.d_inner, d_state + d_state + self.d_inner, bias=False)
+
+        # SSM A parameter (state transition matrix)
+        # Initialize as in the paper: A_i = -exp(i+1) for i in [0, d_state)
+        A = torch.arange(1, d_state + 1, dtype=torch.float32).unsqueeze(0).expand(self.d_inner, -1)
+        self.A_log = nn.Parameter(torch.log(A))  # Store in log space for stability
+
+        # D parameter (skip connection)
+        self.D = nn.Parameter(torch.ones(self.d_inner))
+
+        # Output projection
+        self.out_proj = nn.Linear(self.d_inner, d_model, bias=config.bias)
+        self.dropout = nn.Dropout(config.dropout)
+
+    def forward(self, x):
+        """
+        x: (B, L, D) where B=batch, L=sequence length, D=d_model
+        """
+        batch, seqlen, dim = x.shape
+
+        # Normalize input
+        x_norm = self.norm(x)
+
+        # Input projection with expansion and split into two paths
+        xz = self.in_proj(x_norm)  # (B, L, 2*d_inner)
+        x_ssm, z = xz.chunk(2, dim=-1)  # Each (B, L, d_inner)
+
+        # Apply causal convolution for local context
+        # Rearrange for Conv1d: (B, L, D) -> (B, D, L)
+        x_ssm = x_ssm.transpose(1, 2)  # (B, d_inner, L)
+        x_ssm = self.conv1d(x_ssm)[:, :, :seqlen]  # Trim to sequence length
+        x_ssm = x_ssm.transpose(1, 2)  # (B, L, d_inner)
+
+        # Activation
+        x_ssm = F.silu(x_ssm)
+
+        # SSM (selective state space model)
+        y = self.selective_scan(x_ssm)
+
+        # Gating mechanism (like in GLU)
+        z = F.silu(z)
+        y = y * z
+
+        # Output projection
+        output = self.out_proj(y)
+        output = self.dropout(output)
+
+        # Residual connection
+        return x + output
+
+    def selective_scan(self, x):
+        """
+        Selective SSM scan. This is a simplified implementation.
+        x: (B, L, d_inner)
+        returns: (B, L, d_inner)
+        """
+        batch, seqlen, d_inner = x.shape
+
+        # Get SSM parameters from input (making them selective)
+        x_proj_out = self.x_proj(x)  # (B, L, d_state + d_state + d_inner)
+
+        # Split into B, C, and delta (Δ)
+        delta, B, C = torch.split(
+            x_proj_out,
+            [self.d_inner, self.d_state, self.d_state],
+            dim=-1
+        )
+
+        # Ensure delta is positive using softplus
+        delta = F.softplus(delta)  # (B, L, d_inner)
+
+        # Get A (state transition matrix) from log-space
+        A = -torch.exp(self.A_log)  # (d_inner, d_state)
+
+        # Discretize continuous-time SSM to discrete-time using zero-order hold (ZOH)
+        # This is a simplification; full implementation would use more sophisticated discretization
+        deltaA = torch.exp(delta.unsqueeze(-1) * A)  # (B, L, d_inner, d_state)
+        deltaB = delta.unsqueeze(-1) * B.unsqueeze(2)  # (B, L, d_inner, d_state)
+
+        # Perform recurrent scan
+        # Initialize hidden state
+        h = torch.zeros(batch, d_inner, self.d_state, device=x.device, dtype=x.dtype)
+        ys = []
+
+        for t in range(seqlen):
+            # Get input at time t
+            x_t = x[:, t, :]  # (B, d_inner)
+
+            # Update state: h_t = A * h_{t-1} + B * x_t
+            h = deltaA[:, t] * h + deltaB[:, t] * x_t.unsqueeze(-1)
+
+            # Output: y_t = C * h_t + D * x_t
+            y_t = torch.einsum('bdn,bn->bd', h, C[:, t]) + self.D * x_t
+            ys.append(y_t)
+
+        y = torch.stack(ys, dim=1)  # (B, L, d_inner)
+        return y
+
 @dataclass
 class GPTConfig:
     block_size: int = 1024
@@ -114,6 +249,11 @@ class GPTConfig:
     n_embd: int = 768
     dropout: float = 0.0
     bias: bool = True # True: bias in Linears and LayerNorms, like GPT-2. False: a bit better and faster
+    # Mamba-specific config
+    use_mamba: bool = False # Use Mamba blocks instead of transformer blocks
+    d_state: int = 16 # SSM state dimension (for Mamba)
+    d_conv: int = 4 # Convolution kernel size (for Mamba)
+    expand: int = 2 # Expansion factor (for Mamba)
 
 class GPT(nn.Module):
 
@@ -123,11 +263,14 @@ class GPT(nn.Module):
         assert config.block_size is not None
         self.config = config
 
+        # Choose block type based on config
+        block_class = MambaBlock if getattr(config, 'use_mamba', False) else Block
+
         self.transformer = nn.ModuleDict(dict(
             wte = nn.Embedding(config.vocab_size, config.n_embd),
             wpe = nn.Embedding(config.block_size, config.n_embd),
             drop = nn.Dropout(config.dropout),
-            h = nn.ModuleList([Block(config) for _ in range(config.n_layer)]),
+            h = nn.ModuleList([block_class(config) for _ in range(config.n_layer)]),
             ln_f = LayerNorm(config.n_embd, bias=config.bias),
         ))
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
